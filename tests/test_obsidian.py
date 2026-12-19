@@ -175,3 +175,18 @@ class Desktop(unittest.TestCase):
         self.assertFalse((self.vault / media / "Unused.png").exists())
         self.run_command(self.mirror + ["--apply"])
         self.assertFalse((self.out / "Media/secret.png").exists())
+
+        # File an unmarked inbox note with Obsidian and sync in a fresh process.
+        (self.out / note).write_text("Ready to file\n")
+        self.run_command(self.mirror + ["--apply"])
+        self.wait(lambda: not selected())
+        filed = "Projects/Filed.md"
+        self.obsidian("move", "path=" + note, "to=" + filed)
+        self.wait(lambda: (self.vault / filed).is_file() and not (self.vault / note).exists())
+        self.assertIn("Remove " + note, self.run_command(self.mirror).stdout)
+        self.assertTrue((self.out / note).exists())
+        self.run_command(self.mirror + ["--apply"])
+        self.assertFalse((self.out / note).exists())
+        self.assertFalse((self.vault / note).exists())
+        self.assertEqual((self.vault / filed).read_text(), "Ready to file\n")
+        self.assertTrue((self.out / media / "Plot.png").is_file())

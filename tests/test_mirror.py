@@ -249,6 +249,124 @@ class Safety(unittest.TestCase):
         self.assertNotIn("AgentInbox", state.read_text())
         self.assertIn("Import AgentInbox", state.with_suffix(".log").read_text())
 
+    def test_move_out_of_inbox_removes_only_the_destination_note(self):
+        note = Path("AgentInbox/Batch/Review.md")
+        image = Path("Media/AgentMedia/Figure.png")
+        for path, data in [(note, b"[[Figure.png]]"), (image, PNG),
+                           (note.with_name("other.md"), b"stay")]:
+            (self.out / path).parent.mkdir(parents=True, exist_ok=True)
+            (self.out / path).write_bytes(data)
+        self.sync(attachments_folder="Media")
+        filed = self.vault / "Filed and renamed.md"
+        (self.vault / note).rename(filed)
+        original = filed.stat()
+        (self.out / image).write_bytes(PNG + b"later")
+        state = next((self.root / ".agent-mirror-cli").glob("*.json"))
+        before = state.read_bytes()
+        with contextlib.redirect_stdout(io.StringIO()) as preview:
+            self.sync(apply=False, attachments_folder="Media")
+        self.assertIn(f"Remove {note}", preview.getvalue())
+        self.assertNotIn("Import", preview.getvalue())
+        self.assertEqual(state.read_bytes(), before)
+        self.assertTrue((self.out / note).is_file())
+        self.assertFalse((self.vault / note).exists())
+        self.sync(attachments_folder="Media")
+        self.sync(attachments_folder="Media")
+        self.assertFalse((self.out / note).exists())
+        self.assertFalse((self.vault / note).exists())
+        self.assertFalse((self.out / filed.name).exists())
+        self.assertEqual(filed.read_bytes(), b"[[Figure.png]]")
+        self.assertEqual(filed.stat().st_ino, original.st_ino)
+        self.assertEqual(filed.stat().st_mtime_ns, original.st_mtime_ns)
+        self.assertEqual((self.vault / image).read_bytes(), PNG)
+        self.assertEqual((self.out / image).read_bytes(), PNG + b"later")
+        self.assertTrue((self.out / note.with_name("other.md")).is_file())
+        self.assertIn(f"Remove {note}", state.with_suffix(".log").read_text())
+        # The same inbox name can be used again.
+        (self.out / note).write_bytes(b"another submission")
+        self.sync(attachments_folder="Media")
+        self.assertEqual((self.vault / note).read_bytes(), b"another submission")
+
+    def test_move_requires_history_and_positive_evidence(self):
+        note = Path("AgentInbox/Report.md")
+        (self.out / note).parent.mkdir()
+        (self.out / note).write_bytes(b"same text")
+        (self.vault / "Report.md").write_bytes(b"same text")
+        self.sync()
+        (self.vault / note).unlink()
+        self.sync()
+        self.assertTrue((self.out / note).exists())
+        self.assertEqual((self.vault / note).read_bytes(), b"same text")
+        # A sync after upgrading should learn already-matching notes on a no-op run.
+        state = next((self.root / ".agent-mirror-cli").glob("*.json"))
+        saved = json.loads(state.read_text())
+        saved.pop("inbox")
+        state.write_text(json.dumps(saved))
+        self.sync()
+        (self.vault / note).rename(self.vault / "Media/Report.md")
+        self.sync()
+        self.assertFalse((self.out / note).exists())
+        self.assertFalse((self.vault / note).exists())
+        self.assertEqual((self.vault / "Report.md").read_bytes(), b"same text")
+
+    def test_move_keeps_new_destination_edits_and_non_notes(self):
+        (self.out / "AgentInbox").mkdir()
+        note = Path("AgentInbox/Report.md")
+        other = Path("AgentInbox/Other.txt")
+        for path in [note, other]:
+            (self.out / path).write_bytes(b"first")
+        self.sync()
+        for path in [note, other]:
+            (self.vault / path).rename(self.vault / path.name)
+        (self.out / note).write_bytes(b"later")
+        self.sync()
+        self.assertEqual((self.vault / note.name).read_bytes(), b"first")
+        for root in [self.vault, self.out]:
+            self.assertEqual((root / note).read_bytes(), b"later")
+            self.assertEqual((root / other).read_bytes(), b"first")
+
+    def test_move_rechecks_destination_and_retries_after_interruption(self):
+        note = Path("AgentInbox/Report.md")
+        (self.out / note).parent.mkdir()
+        (self.out / note).write_bytes(b"original")
+        self.sync()
+        (self.vault / note).rename(self.vault / "Filed.md")
+        with patch.object(mirror, "remove_from_mirror", side_effect=OSError("interruption")):
+            with self.assertRaisesRegex(OSError, "interruption"):
+                self.sync()
+        remove = mirror.remove_filed_note
+
+        def change_before_removal(*args):
+            (self.out / note).write_bytes(b"replacement")
+            remove(*args)
+
+        with patch.object(mirror, "remove_filed_note", change_before_removal):
+            with self.assertRaisesRegex(ValueError, "move changed"):
+                self.sync()
+        self.assertEqual((self.out / note).read_bytes(), b"replacement")
+        self.assertFalse((self.vault / note).exists())
+        self.assertEqual((self.vault / "Filed.md").read_bytes(), b"original")
+
+    def test_move_does_not_unlink_a_replacement_after_checksum(self):
+        note = Path("AgentInbox/Report.md")
+        (self.out / note).parent.mkdir()
+        (self.out / note).write_bytes(b"original")
+        self.sync()
+        (self.vault / note).rename(self.vault / "Filed.md")
+        remove = mirror.remove_from_mirror
+
+        def replace_then_remove(out, path, **kwargs):
+            replacement = out / "replacement.md"
+            replacement.write_bytes(b"new note")
+            replacement.replace(out / path)
+            remove(out, path, **kwargs)
+
+        with patch.object(mirror, "remove_from_mirror", replace_then_remove):
+            with self.assertRaisesRegex(ValueError, "Destination changed"):
+                self.sync()
+        self.assertEqual((self.out / note).read_bytes(), b"new note")
+        self.assertFalse((self.vault / note).exists())
+
     def test_inbox_only_direct_links_to_recognized_agent_media(self):
         (self.vault / "zzAttachments").mkdir()
         self.sync()

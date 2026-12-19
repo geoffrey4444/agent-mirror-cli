@@ -104,6 +104,69 @@ def by_filename(files):
     return by_name
 
 
+def inbox_note(path):
+    return INBOX in path.parents and path.suffix.lower() == ".md"
+
+
+def note_id(info):
+    # A rename preserves the file ID. Guard against reused IDs with creation time,
+    # or conservatively require an unchanged mtime on filesystems without it.
+    stamp = getattr(info, "st_birthtime", info.st_mtime_ns)
+    return f"{info.st_dev}:{info.st_ino}:{stamp}"
+
+
+def checksum(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def inbox_history(vault, paths):
+    """Record successful imports separately from files owned by the outbound mirror."""
+    history = {}
+    for path in paths:
+        if inbox_note(path):
+            source = checked(vault, path)
+            history[str(path)] = {"source": note_id(source.stat()), "sha256": checksum(source)}
+    return history
+
+
+def moved_notes(vault, out, files, current_files, history):
+    # Use only inventoried paths for disk operations. A missing file alone is not a move.
+    missing = {}
+    for path in current_files - files:
+        if not inbox_note(path) or str(path) not in history:
+            continue
+        previous = history[str(path)]
+        if not checked(vault, path).exists() and checksum(checked(out, path)) == previous["sha256"]:
+            missing[previous["source"]] = path
+    if not missing:
+        return {}
+
+    # Only inspect metadata outside the inbox. Never open private notes to look for matches.
+    moved = {}
+    for path in files:
+        if path.suffix.lower() != ".md" or INBOX in path.parents:
+            continue
+        info = (vault / path).lstat()
+        original = missing.get(note_id(info))
+        if original and info.st_ino and info.st_nlink == 1:
+            checked(vault, path)
+            moved[original] = path
+    return moved
+
+
+def remove_filed_note(vault, out, original, filed, previous):
+    # Recheck both sides after other copies. Never delete a newer destination edit.
+    if not inbox_note(original) or INBOX in filed.parents or filed.suffix.lower() != ".md":
+        raise ValueError(f"Invalid inbox move: {original}")
+    destination = checked(out, original)
+    expected = destination.stat()
+    if (checked(vault, original).exists()
+            or note_id(checked(vault, filed).stat()) != previous["source"]
+            or checksum(destination) != previous["sha256"]):
+        raise ValueError(f"Inbox move changed during sync. Retry: {original}")
+    remove_from_mirror(out, original, expected=expected)
+
+
 def select(vault, rows, files, incoming):
     # Look up CLI paths in the inventory. Never interpret a link as a disk path.
     available = {key(p): p for p in files}
@@ -253,12 +316,19 @@ def sync(vault, out, *, cli="obsidian", apply=False, attachments_folder=DEFAULT_
         check_initial_destination(out, agent_media)
         saved = {"files": [], "folders": []}
     old_files, old_dirs = set(map(Path, saved["files"])), set(map(Path, saved["folders"]))
+    history = saved.get("inbox", {})
+    if not isinstance(history, dict) or not all(
+        isinstance(item, dict) and isinstance(item.get("source"), str)
+        and isinstance(item.get("sha256"), str) for item in history.values()
+    ):
+        raise ValueError("Invalid local inbox record")
 
     rows = query(cli, vault)
     folders, files = inventory(vault)
     current_dirs, current_files = inventory(out)
+    moved = moved_notes(vault, out, files, current_files, history)
     inbox_dirs, inbox_files, inbox_notes, inbox_owners = select_inbox(
-        out, current_dirs, current_files, agent_media
+        out, current_dirs, current_files - moved.keys(), agent_media
     )
     for path in inbox_dirs:
         require_import_path(path, agent_media, directory=True)
@@ -307,7 +377,7 @@ def sync(vault, out, *, cli="obsidian", apply=False, attachments_folder=DEFAULT_
         if p not in current_files or not filecmp.cmp(checked(vault, p), checked(out, p), shallow=False)
     )
     actions = [("Remove", remove), ("Prune", prune), ("Make", create), ("Copy", copy),
-               ("Vault+", make_in_vault), ("Import", import_files)]
+               ("Vault+", make_in_vault), ("Import", import_files), ("Remove", sorted(moved))]
     lines = [f"  {action:6} {path}" for action, paths in actions for path in paths]
     mode = "Sync" if apply else "Preview"
     print(f"{mode}: {len(notes)} notes, {len(owners)} attachments, {len(folders)} folders")
@@ -316,16 +386,15 @@ def sync(vault, out, *, cli="obsidian", apply=False, attachments_folder=DEFAULT_
     if not apply:
         return
 
-    def remember(paths, dirs):
-        record = {"files": sorted(map(str, paths)), "folders": sorted(map(str, dirs))}
+    def remember(paths, dirs, inbox):
+        record = {"files": sorted(map(str, paths)), "folders": sorted(map(str, dirs)), "inbox": inbox}
         with write_file(state_dir, Path(state.name), replace=True) as output:
             output.write(json.dumps(record).encode("utf-8"))
 
     # Journal planned paths first so the next run can recover after interruption.
     state_dir.mkdir(mode=0o700, exist_ok=True)
-    if not lines and old_files == wanted and old_dirs == folders and state.exists():
-        return
-    remember(old_files | wanted, old_dirs | folders)
+    if lines:
+        remember(old_files | wanted, old_dirs | folders, history)
     for path in remove:
         remove_from_mirror(out, path)
     for path in prune:
@@ -339,7 +408,11 @@ def sync(vault, out, *, cli="obsidian", apply=False, attachments_folder=DEFAULT_
         make_directory(vault, path)
     for path in import_files:
         publish(out, vault, path, inbox_notes, inbox_owners, import_media=agent_media)
-    remember(wanted, folders)
+    for path, filed in sorted(moved.items()):
+        remove_filed_note(vault, out, path, filed, history[str(path)])
+    synced = inbox_history(vault, inbox_files)
+    if lines or old_files != wanted or old_dirs != folders or history != synced or not state.exists():
+        remember(wanted, folders, synced)
     if lines:
         append_log(state_dir, log_path, "\n".join([time.strftime("%Y-%m-%d %H:%M:%S"), *lines]) + "\n")
 

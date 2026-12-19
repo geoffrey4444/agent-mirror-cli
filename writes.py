@@ -50,12 +50,19 @@ def make_directory(root, path):
         os.mkdir(name, dir_fd=fd)
 
 
-def remove_from_mirror(out, path, *, directory=False):
+def remove_from_mirror(out, path, *, directory=False, expected=None):
     with entry(out, path) as (fd, name):
         if directory:
             if not any((out / path).iterdir()):
                 os.rmdir(name, dir_fd=fd)
         else:
+            if expected is not None:
+                # The destination may have been replaced while its contents were checked.
+                current = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                if (not os.path.samestat(expected, current) or current.st_nlink != 1
+                        or current.st_mtime_ns != expected.st_mtime_ns
+                        or current.st_ctime_ns != expected.st_ctime_ns or current.st_size != expected.st_size):
+                    raise ValueError(f"Destination changed before removal. Retry: {path}")
             os.unlink(name, dir_fd=fd)
 
 

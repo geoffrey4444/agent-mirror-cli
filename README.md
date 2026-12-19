@@ -85,7 +85,15 @@ The script checks every proposed vault write against `AgentInbox/` and `zzAttach
 - Outside the inbox, only supported media directly linked from inbox `.md` notes can be imported. Put it under `zzAttachments/AgentMedia/` in the destination. The same path and subfolders are used in the vault. Use `--attachments-folder Media` on every run if your top-level attachments folder is `Media` instead. Only the `AgentMedia` subfolder qualifies.
 - Both ordinary links and embeds work. For example, `AgentInbox/Report.md` can use `[[zzAttachments/AgentMedia/Plot.png]]` and `![Guide](../zzAttachments/AgentMedia/Field%20guide.pdf#page=2)`. Python recognizes direct wikilinks and inline Markdown links in the destination. Use a full vault path or explicit relative path for duplicate names. Ambiguous names, external URLs, unlinked files and files that fail the [media checks](media.py) are skipped.
 - These two trees are reserved for imports. The outbound mirror leaves them alone, even if an inbox note sets `agent-visible: true`. Incoming files never authorize exports of other vault contents.
-- The destination wins for matching paths. A later run can replace your edits in the vault. Move work you want to keep editing to a different vault folder and remove the destination copy. Removing a destination file or link never deletes the vault copy.
+- The destination wins for matching paths. A later run can replace your edits in the vault while a note is still in `AgentInbox`. Removing a destination file or link never deletes the vault copy.
+
+### Filing an inbox note
+
+After a successful `--apply`, move the Markdown note out of `AgentInbox` to another visible folder in the same vault. You can rename it during the move. The next preview shows `Remove AgentInbox/…` and the next applied sync removes the unchanged destination copy. The filed note and its media stay in place. The usual `agent-visible` rules apply at the new path.
+
+**When upgrading, run the updated script once with `--apply` before moving existing notes.** This records file identities and checksums locally, even if the two copies already match. The script detects moves by file identity without reading private note contents. On systems without file creation times, the modification time must also match.
+
+If the destination copy has changed, the new version comes into the inbox as a fresh submission. If the source note simply disappears or the move cannot be verified (for example, a copy followed by a deletion), the destination copy is imported again. The script never removes a destination note based on a missing source path alone.
 
 The synthetic vault uses `Media` for attachments. To try this after the demo, run the following from the project directory.
 
