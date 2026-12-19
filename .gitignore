@@ -1,0 +1,5 @@
+__pycache__/
+*.zip
+.DS_Store
+synthetic-vault/.obsidian/
+synthetic-vault/.trash/

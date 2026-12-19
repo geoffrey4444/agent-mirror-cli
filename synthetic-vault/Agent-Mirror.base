@@ -1,0 +1,24 @@
+filters:
+  and:
+    - 'file.ext == "md"'
+    - 'formula.approved'
+formulas:
+  approved: 'file.properties.keys().contains("agent-visible") && note["agent-visible"].isType("boolean") && note["agent-visible"] == true'
+  modified: 'file.mtime.format("x")'
+  bytes: 'file.size.toString()'
+  attachments: >-
+    file.embeds.filter(
+      value.asFile() != null &&
+      ["png","apng","jpg","jpeg","jfif","gif","bmp","webp","svg","avif","heif","heic","tif","tiff","ico","jxl","psd","dng","cr2","nef","orf","arw","raf","rw2",
+       "mp3","wav","wave","ogg","oga","opus","flac","m4a","aac","aiff","aif","amr","wma","mid","midi","ac3","caf","mp2",
+       "mp4","m4v","mkv","mov","qt","webm","avi","mpg","mpeg","ogv","wmv","flv","3g2","3gp","m2ts","mts","pdf"].contains(value.asFile().ext.lower())
+    ).map(value.toString() + "\t" + value.asFile().path).unique().join("\n")
+views:
+  - type: table
+    name: Mirror
+    order:
+      - file.path
+      - formula.attachments
+      - formula.approved
+      - formula.modified
+      - formula.bytes

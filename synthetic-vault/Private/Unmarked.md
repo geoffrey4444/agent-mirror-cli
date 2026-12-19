@@ -1,0 +1,2 @@
+SYNTHETIC_PRIVATE_SENTINEL
+![[Media/secret.png]]

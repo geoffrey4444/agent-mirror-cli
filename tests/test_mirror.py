@@ -1,0 +1,330 @@
+import contextlib
+import io
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import mirror
+from media import valid_media
+
+FIXTURE = Path(__file__).resolve().parents[1] / "synthetic-vault"
+YES = b"---\nagent-visible: true\n---\n"
+EMBED = "[[photo.png|150]]\tMedia/photo.png"
+PNG = (FIXTURE / "Media/diagram.png").read_bytes()
+
+
+class Safety(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name).resolve()
+        self.root, self.vault, self.out = root, root / "Notes", root / "Mirror"
+        (self.vault / "Media").mkdir(parents=True)
+        self.out.mkdir()
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(patch.object(Path, "home", return_value=root))
+        stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+        stack.enter_context(contextlib.redirect_stderr(io.StringIO()))
+        shutil.copyfile(FIXTURE / mirror.BASE, self.vault / mirror.BASE)
+        self.note = self.vault / "Open.md"
+        self.note.write_bytes(YES + b"![[photo.png|150]]\n")
+        self.photo = self.vault / "Media/photo.png"
+        self.photo.write_bytes(PNG)
+        (self.vault / "Private.md").write_bytes(b"private")
+        self.rows = [self.row()]
+
+    def row(self, name="Open.md", attachments=EMBED):
+        stat = (self.vault / name).stat()
+        return {"path": name, "approved": "true", "attachments": attachments,
+                "bytes": str(stat.st_size), "modified": str(round(stat.st_mtime * 1000))}
+
+    def sync(self, apply=True):
+        with patch.object(mirror, "query", return_value=self.rows):
+            mirror.sync(self.vault, self.out, apply=apply)
+
+    def files(self):
+        return {p.relative_to(self.out).as_posix() for p in self.out.rglob("*") if p.is_file()}
+
+    def test_same_base_in_demo(self):
+        self.assertEqual((FIXTURE / mirror.BASE).read_bytes(), (FIXTURE.parent / mirror.BASE).read_bytes())
+
+    def test_checkbox_guard(self):
+        for value in ["false", '"true"', "'true'", "yes", "on", "1", "null", "", "[true]", "*alias",
+                      "!!bool true", "true#not-a-comment", "true\nagent-visible: true", "true\nagent-visible: false"]:
+            with self.subTest(value=value):
+                self.assertFalse(mirror.direct_checkbox(f"---\nagent-visible: {value}\n---".encode()))
+        for text in [b"", b"no header\n" + YES, b"---\nagent-visible: true",
+                     b"---\n  agent-visible: true\n---", b"---\nAgent-Visible: true\n---"]:
+            self.assertFalse(mirror.direct_checkbox(text))
+        for text in [YES, b"\xef\xbb\xbf" + YES.replace(b"\n", b"\r\n"),
+                     b'---\n"agent-visible": True # comment\n---']:
+            self.assertTrue(mirror.direct_checkbox(text))
+
+    def test_preview_has_no_side_effects(self):
+        self.sync(apply=False)
+        self.assertFalse((self.root / ".agent-mirror-cli").exists())
+        self.assertFalse(list(self.out.iterdir()))
+
+    def test_invalid_cli_responses_do_not_delete(self):
+        self.sync()
+        for text in ["Error: Base file not found", "", "bad json", "{}", "null", "[{}]",
+                     json.dumps([dict(self.row(), approved="false")])]:
+            with self.subTest(text=text), patch("subprocess.run", side_effect=[
+                subprocess.CompletedProcess([], 0, str(self.vault)), subprocess.CompletedProcess([], 0, text)
+            ]):
+                with self.assertRaises(ValueError):
+                    mirror.sync(self.vault, self.out, apply=True)
+                self.assertEqual(self.files(), {"Open.md", "Media/photo.png"})
+
+    def test_wrong_vault_rejected_before_query(self):
+        with patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0, str(self.root))) as run:
+            with self.assertRaisesRegex(ValueError, "different vault"):
+                mirror.sync(self.vault, self.out, apply=True)
+            self.assertEqual(run.call_count, 1)
+            self.assertEqual(run.call_args.args[0][1], "vault=Notes")
+
+    def test_refuse_missing_overlapping_or_nonempty_folders(self):
+        for dest in [self.vault, self.root, self.vault / "Media", self.root / "missing"]:
+            with self.assertRaises((ValueError, OSError)):
+                mirror.sync(self.vault, dest, apply=True)
+        (self.out / "mine").write_bytes(b"keep")
+        with self.assertRaisesRegex(ValueError, "empty"):
+            self.sync()
+        self.assertEqual((self.out / "mine").read_bytes(), b"keep")
+
+    def test_missing_base_keeps_last_mirror(self):
+        self.sync()
+        (self.vault / mirror.BASE).unlink()
+        with self.assertRaises(ValueError):
+            self.sync()
+        self.assertEqual(self.files(), {"Open.md", "Media/photo.png"})
+
+    def test_stale_metadata_does_not_authorize_new_bytes(self):
+        self.note.write_bytes(b"private")
+        with self.assertRaisesRegex(ValueError, "indexing"):
+            self.sync()
+        self.assertFalse(self.files())
+
+    def test_false_or_quoted_checkbox_overrides_stale_selection(self):
+        self.sync()
+        for flag in ["false", '"true"', "yes", ""]:
+            self.note.write_text(f"---\nagent-visible: {flag}\n---\nprivate")
+            self.rows = [self.row()]
+            self.sync()
+            self.assertFalse(self.files())
+
+    def test_changed_approval_between_plan_and_copy(self):
+        notes = {Path("Open.md"): self.note.read_bytes()}
+        self.note.write_bytes(b"private")
+        for name in ["Open.md", "Media/photo.png"]:
+            with self.assertRaisesRegex(ValueError, "Approval changed"):
+                mirror.publish(self.vault, self.out, Path(name), notes,
+                               {Path("Media/photo.png"): {Path("Open.md")}}, False)
+        self.assertFalse(self.files())
+
+    def test_malicious_cli_paths_cannot_escape(self):
+        for name in ["../other.md", "/other.md", "Media/photo.png", "C:\\bad.md", ".obsidian/private.md"]:
+            self.rows = [dict(self.row(), path=name)]
+            with self.assertRaises(ValueError):
+                self.sync()
+        self.rows = [self.row(attachments="[[other.png]]\t../other.png\n[[Private.md]]\tPrivate.md")]
+        self.sync()
+        self.assertEqual(self.files(), {"Open.md"})
+
+    def test_ambiguous_link_skipped_until_explicit(self):
+        (self.vault / "photo.png").write_bytes(PNG)
+        self.sync()
+        self.assertEqual(self.files(), {"Open.md"})
+        self.rows = [self.row(attachments="[[Media/photo.png|120]]\tMedia/photo.png")]
+        self.sync()
+        self.assertEqual(self.files(), {"Open.md", "Media/photo.png"})
+
+    def test_resolve_relative_root_fragments_and_case(self):
+        photo = Path("Media/photo.png")
+        for link in ["../Media/photo.png", "/Media/photo.png", "Media/PHOTO.png#page=1", "photo.png|500"]:
+            self.assertTrue(mirror.unambiguous("[[" + link + "]]", photo, Path("Notes/Test.md"), [photo]))
+        for link in ["../../Media/photo.png", "wrong/photo.png", "https://host/Media/photo.png"]:
+            self.assertFalse(mirror.unambiguous("[[" + link + "]]", photo, Path("Notes/Test.md"), [photo]))
+
+    def test_shared_media_until_final_embed_removed(self):
+        (self.vault / "Second.md").write_bytes(self.note.read_bytes())
+        self.rows.append(self.row("Second.md"))
+        self.sync()
+        self.rows.pop(0)
+        self.sync()
+        self.assertEqual(self.files(), {"Second.md", "Media/photo.png"})
+        self.rows = [self.row("Second.md", None)]
+        self.sync()
+        self.assertEqual(self.files(), {"Second.md"})
+        self.assertEqual(self.photo.read_bytes(), PNG)
+
+    def test_destination_edits_never_flow_back(self):
+        self.sync()
+        original = self.note.read_bytes()
+        (self.out / "Open.md").write_bytes(b"external edit")
+        (self.out / "Media/photo.png").unlink()
+        self.sync()
+        self.assertEqual(self.note.read_bytes(), original)
+        self.assertEqual((self.out / "Open.md").read_bytes(), original)
+        self.assertEqual((self.out / "Media/photo.png").read_bytes(), PNG)
+
+    def test_hidden_config_files_and_private_note_bodies_are_not_read(self):
+        config = self.vault / ".obsidian/plugins/test"
+        config.mkdir(parents=True)
+        (config / "secret.md").write_bytes(YES)
+        original = Path.read_bytes
+        def read(path):
+            self.assertEqual(path, self.note)
+            return original(path)
+        with patch.object(Path, "read_bytes", read):
+            self.sync()
+        self.assertTrue((self.out / ".obsidian/plugins/test").is_dir())
+        self.assertEqual(self.files(), {"Open.md", "Media/photo.png"})
+
+    def test_remove_only_owned_files_and_empty_folders(self):
+        (self.vault / "Empty/Nested").mkdir(parents=True)
+        self.sync()
+        (self.out / "Media/keep.txt").write_bytes(b"keep")
+        shutil.rmtree(self.vault / "Empty")
+        self.photo.unlink()
+        self.photo.parent.rmdir()
+        self.rows = []
+        self.sync()
+        self.assertEqual(self.files(), {"Media/keep.txt"})
+        self.assertFalse((self.out / "Empty").exists())
+        self.assertTrue(self.note.is_file())
+
+    def test_unmanaged_collision_preserved(self):
+        self.rows = []
+        self.sync()
+        (self.out / "Open.md").write_bytes(b"keep")
+        self.rows = [self.row()]
+        with self.assertRaisesRegex(ValueError, "unmanaged"):
+            self.sync()
+        self.assertEqual((self.out / "Open.md").read_bytes(), b"keep")
+
+    @unittest.skipIf(os.name == "nt", "symlinks need extra permissions on Windows")
+    def test_links_cannot_redirect_source_or_destination(self):
+        external = self.root / "outside"
+        external.mkdir()
+        self.photo.unlink()
+        (external / "photo.png").write_bytes(PNG)
+        self.photo.symlink_to(external / "photo.png")
+        (self.vault / "Outside").symlink_to(external, target_is_directory=True)
+        self.sync()
+        self.assertEqual(self.files(), {"Open.md"})
+        self.assertFalse((self.out / "Outside").exists())
+        self.photo.unlink()
+        self.photo.write_bytes(PNG)
+        (self.out / "Media").rmdir()
+        (self.out / "Media").symlink_to(external, target_is_directory=True)
+        with self.assertRaises(ValueError):
+            self.sync()
+        self.assertEqual((external / "photo.png").read_bytes(), PNG)
+
+    def test_hard_link_rejected(self):
+        os.link(self.note, self.root / "external.md")
+        with self.assertRaises(ValueError):
+            self.sync()
+        self.assertFalse(self.files())
+
+    def test_media_signatures_and_replacement(self):
+        for name in ["diagram.png", "Field guide.pdf", "demo.mp4", "badge.svg", "tone.wav"]:
+            self.assertTrue(valid_media(FIXTURE / "Media" / name))
+        for name in ["disguised.jpg", "memo.txt"]:
+            self.assertFalse(valid_media(FIXTURE / "Media" / name))
+        self.sync()
+        self.photo.write_bytes(b"private text")
+        self.sync()
+        self.assertEqual(self.files(), {"Open.md"})
+
+    def test_no_symlinked_directory_deletion(self):
+        if os.name == "nt":
+            self.skipTest("symlinks need extra permissions on Windows")
+        self.sync()
+        (self.out / "Media").rename(self.root / "other")
+        (self.out / "Media").symlink_to(self.root / "other", target_is_directory=True)
+        self.rows = []
+        # The source folder is gone. The old path now points outside the mirror.
+        self.photo.unlink()
+        self.photo.parent.rmdir()
+        self.sync()
+        self.assertEqual((self.root / "other/photo.png").read_bytes(), PNG)
+
+    def test_corrupt_state_cannot_escape_destination(self):
+        self.sync()
+        state = next((self.root / ".agent-mirror-cli").glob("*.json"))
+        obj = json.loads(state.read_text())
+        obj["files"].append("../Notes/Private.md")
+        state.write_text(json.dumps(obj))
+        self.rows = []
+        self.sync()
+        self.assertEqual((self.vault / "Private.md").read_bytes(), b"private")
+
+    def test_interrupted_copy_is_removed_and_can_resume(self):
+        def interrupted(src, dst, block_size):
+            dst.write(src.read(10))
+            raise OSError("test interruption")
+        with patch("shutil.copyfileobj", interrupted):
+            with self.assertRaisesRegex(OSError, "interruption"):
+                self.sync()
+        self.assertNotIn("Media/photo.png", self.files())
+        self.sync()
+        self.assertEqual((self.out / "Media/photo.png").read_bytes(), PNG)
+
+    def test_larger_than_one_copy_buffer(self):
+        blob = PNG + b"x" * 2_100_000
+        self.photo.write_bytes(blob)
+        self.sync()
+        self.assertEqual((self.out / "Media/photo.png").read_bytes(), blob)
+
+    def test_bad_svg_and_false_prefix(self):
+        for filename, data in [
+            ("x.svg", b'<p>This is not a picture</p>'),
+            ("x.bmp", b"BM is a misleading prefix for this text."),
+            ("x.svg", b'<!DOCTYPE svg><svg xmlns="http://www.w3.org/2000/svg"/>'),
+            ("x.md", PNG), ("x.pdf", PNG), ("x.wav", PNG)
+        ]:
+            path = self.root / filename
+            path.write_bytes(data)
+            self.assertFalse(valid_media(path))
+
+    def test_revocation_survives_restart_with_empty_selection(self):
+        self.sync()
+        self.rows = []
+        self.sync()
+        self.assertFalse(self.files())
+        self.assertTrue((self.out / "Media").is_dir())
+        log = next((self.root / ".agent-mirror-cli").glob("*.log")).read_text()
+        self.assertIn("Remove", log)
+        self.assertNotIn("Private.md", log)
+
+    def test_updated_note_replaces_copy_and_preserves_original(self):
+        self.sync()
+        data = YES + "Changed 🌿".encode()
+        self.note.write_bytes(data)
+        self.rows = [self.row(attachments=None)]
+        self.sync()
+        self.assertEqual((self.out / "Open.md").read_bytes(), data)
+        self.assertEqual(self.note.read_bytes(), data)
+        self.assertEqual(self.files(), {"Open.md"})
+
+    def test_cli_error_cannot_be_used_as_paths(self):
+        with patch("subprocess.run", side_effect=subprocess.TimeoutExpired("obsidian", 90)):
+            with self.assertRaises(subprocess.TimeoutExpired):
+                mirror.sync(self.vault, self.out, apply=True)
+        self.assertFalse(list(self.out.iterdir()))
+
+    def test_lost_state_does_not_adopt_previous_mirror(self):
+        self.sync()
+        next((self.root / ".agent-mirror-cli").glob("*.json")).unlink()
+        self.rows = []
+        with self.assertRaisesRegex(ValueError, "empty"):
+            self.sync()
+        self.assertEqual(self.files(), {"Open.md", "Media/photo.png"})
