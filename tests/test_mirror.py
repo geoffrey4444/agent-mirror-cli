@@ -45,9 +45,9 @@ class Safety(unittest.TestCase):
         return {"path": name, "approved": "true", "attachments": attachments,
                 "bytes": str(stat.st_size), "modified": str(round(stat.st_mtime * 1000))}
 
-    def sync(self, apply=True):
+    def sync(self, apply=True, **kwargs):
         with patch.object(mirror, "query", return_value=self.rows):
-            mirror.sync(self.vault, self.out, apply=apply)
+            mirror.sync(self.vault, self.out, apply=apply, **kwargs)
 
     def files(self):
         return {p.relative_to(self.out).as_posix() for p in self.out.rglob("*") if p.is_file()}
@@ -205,7 +205,7 @@ class Safety(unittest.TestCase):
         self.assertEqual(self.files(), {"Second.md"})
         self.assertEqual(self.photo.read_bytes(), PNG)
 
-    def test_destination_edits_never_flow_back(self):
+    def test_outbound_edits_never_flow_back(self):
         self.sync()
         original = self.note.read_bytes()
         (self.out / "Open.md").write_bytes(b"external edit")
@@ -214,6 +214,206 @@ class Safety(unittest.TestCase):
         self.assertEqual(self.note.read_bytes(), original)
         self.assertEqual((self.out / "Open.md").read_bytes(), original)
         self.assertEqual((self.out / "Media/photo.png").read_bytes(), PNG)
+
+    def test_inbox_preview_import_updates_and_no_source_deletions(self):
+        inbox = self.out / "AgentInbox"
+        (inbox / "Nested/Empty").mkdir(parents=True)
+        data = {"Nested/New.md": b"Unmarked\r\n", "loose.png": PNG,
+                "Nested/raw.bin": b"\x00\xff", ".hidden": b"inside"}
+        for name, blob in data.items():
+            (inbox / name).write_bytes(blob)
+        source = self.vault / "AgentInbox"
+        with contextlib.redirect_stdout(io.StringIO()) as preview:
+            self.sync(apply=False)
+        self.assertIn("Import AgentInbox/Nested/New.md", preview.getvalue())
+        self.assertFalse(source.exists())
+        self.assertFalse((self.root / ".agent-mirror-cli").exists())
+        self.sync()
+        for name, blob in data.items():
+            self.assertEqual((source / name).read_bytes(), blob)
+        self.assertTrue((source / "Nested/Empty").is_dir())
+        self.assertFalse((self.vault / "zzAttachments").exists())
+        (source / "Local.md").write_bytes(b"local")
+        (inbox / "Nested/New.md").write_bytes(b"revised")
+        self.sync()
+        self.assertEqual((source / "Nested/New.md").read_bytes(), b"revised")
+        self.assertFalse((inbox / "Local.md").exists())
+        with contextlib.redirect_stdout(io.StringIO()) as repeat:
+            self.sync()
+        self.assertEqual(len(repeat.getvalue().splitlines()), 1)
+        shutil.rmtree(inbox)
+        self.sync()
+        self.assertEqual((source / "Nested/New.md").read_bytes(), b"revised")
+        self.assertFalse(inbox.exists())
+        state = next((self.root / ".agent-mirror-cli").glob("*.json"))
+        self.assertNotIn("AgentInbox", state.read_text())
+        self.assertIn("Import AgentInbox", state.with_suffix(".log").read_text())
+
+    def test_inbox_only_direct_links_to_recognized_agent_media(self):
+        self.sync()
+        inbox = self.out / "AgentInbox/Batch"
+        inbox.mkdir(parents=True)
+        media = Path("zzAttachments/AgentMedia")
+        (self.out / media / "Sub").mkdir(parents=True)
+        allowed = {"Sub/Figure.png": PNG, "photo 2.png": PNG, "one.png": PNG,
+                   "Field guide.pdf": (FIXTURE / "Media/Field guide.pdf").read_bytes()}
+        for name, blob in allowed.items():
+            (self.out / media / name).write_bytes(blob)
+        for name in ["unused.png", "code.png", "fenced.png", "comment.png", "remote.png",
+                     "ambiguous.png", "escaped.png", "wrong.md", "other.png", "indirect.png"]:
+            (self.out / media / name).write_bytes(PNG)
+        (self.out / media / "fake.jpg").write_bytes(b"not an image")
+        for name in ["Media/ambiguous.png", "zzAttachments/sibling.png",
+                     "zzAttachments/AgentMediaExtra/prefix.png", "other/AgentMedia/lookalike.png"]:
+            path = self.out / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(PNG)
+        (self.out / "Other.md").write_text("![[other.png]]")
+        (inbox / "Not a note.txt").write_text("![[indirect.png]]")
+        (inbox / "Test.md").write_text(
+            "![[zzAttachments/AgentMedia/Sub/Figure.png|300]] [[one.png]]\n"
+            "[ordinary](../../zzAttachments/AgentMedia/photo%202.png)\n"
+            "![page](</zzAttachments/AgentMedia/Field guide.pdf#page=2>)\n"
+            "[[fake.jpg]] [[ambiguous.png]] [[wrong.md]] [[sibling.png]] [[prefix.png]]\n"
+            "[[other/AgentMedia/lookalike.png]] ![](https://host/remote.png)\n"
+            "[[../../../zzAttachments/AgentMedia/escaped.png]]\n"
+            "`[[code.png]]` <!-- [[comment.png]] -->\n```md\n![[fenced.png]]\n```\n"
+        )
+        self.sync()
+        copied = {p.relative_to(self.vault / media).as_posix(): p.read_bytes()
+                  for p in (self.vault / media).rglob("*") if p.is_file()}
+        self.assertEqual(copied, allowed)
+        for name in ["Media/ambiguous.png", "zzAttachments/sibling.png",
+                     "zzAttachments/AgentMediaExtra", "other", "Other.md"]:
+            self.assertFalse((self.vault / name).exists())
+        (self.out / media / "one.png").write_bytes(PNG + b"updated")
+        self.sync()
+        self.assertEqual((self.vault / media / "one.png").read_bytes(), PNG + b"updated")
+        (inbox / "Test.md").write_text("No remaining references")
+        (self.out / media / "one.png").write_bytes(PNG)
+        self.sync()
+        self.assertEqual((self.vault / media / "one.png").read_bytes(), PNG + b"updated")
+
+    def test_no_inbox_no_import_and_checkbox_cannot_export_private_attachment(self):
+        self.rows = []
+        self.sync()
+        media = self.out / "zzAttachments/AgentMedia"
+        media.mkdir(parents=True)
+        (media / "image.png").write_bytes(PNG)
+        (self.out / "AgentInboxExtra").mkdir()
+        (self.out / "AgentInboxExtra/Other.md").write_text("![[image.png]]")
+        self.sync()
+        self.assertFalse((self.vault / "zzAttachments").exists())
+        self.assertFalse((self.vault / "AgentInboxExtra").exists())
+        (self.out / "AgentInbox").mkdir()
+        name = "AgentInbox/Request.md"
+        (self.out / name).write_bytes(YES + b"![[Media/photo.png]]")
+        self.sync()
+        self.rows = [self.row(name, "[[Media/photo.png]]\tMedia/photo.png")]
+        self.sync()
+        self.assertFalse((self.out / "Media/photo.png").exists())
+        (self.out / name).unlink()
+        self.sync()
+        self.assertFalse((self.out / name).exists())
+        self.assertTrue((self.vault / name).is_file())
+
+    def test_configurable_attachments_folder_and_first_sync_guard(self):
+        (self.out / "AgentInbox").mkdir()
+        (self.out / "AgentInbox/Record.md").write_text("![[AgentMedia/a.png]]")
+        (self.out / "Media/AgentMedia").mkdir(parents=True)
+        (self.out / "Media/AgentMedia/a.png").write_bytes(PNG)
+        (self.out / "Media/Other.png").write_bytes(PNG)
+        with self.assertRaisesRegex(ValueError, "empty"):
+            self.sync(attachments_folder="Media")
+        (self.out / "Media/Other.png").unlink()
+        for bad in ["", ".", "..", "/tmp", "../Media", "A\\B", ".obsidian", "agentinbox"]:
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                self.sync(attachments_folder=bad)
+        self.sync(attachments_folder="Media")
+        self.assertEqual((self.vault / "Media/AgentMedia/a.png").read_bytes(), PNG)
+        self.assertEqual((self.out / "Media/photo.png").read_bytes(), PNG)
+
+    def test_interrupted_inbox_update_preserves_existing_file(self):
+        self.sync()
+        (self.out / "AgentInbox").mkdir()
+        target = Path("AgentInbox/raw.bin")
+        (self.out / target).write_bytes(b"old")
+        self.sync()
+        (self.out / target).write_bytes(b"replacement")
+        with patch("shutil.copyfileobj", side_effect=OSError("interruption")):
+            with self.assertRaisesRegex(OSError, "interruption"):
+                self.sync()
+        self.assertEqual((self.vault / target).read_bytes(), b"old")
+        self.assertEqual(list((self.vault / "AgentInbox").iterdir()), [self.vault / target])
+        self.sync()
+        self.assertEqual((self.vault / target).read_bytes(), b"replacement")
+
+    def test_inbox_link_rechecked_before_importing_media(self):
+        self.sync()
+        note = self.out / "AgentInbox/Report.md"
+        note.parent.mkdir()
+        note.write_text("[[plot.png]]")
+        media = Path("zzAttachments/AgentMedia/plot.png")
+        (self.out / media).parent.mkdir(parents=True)
+        (self.out / media).write_bytes(PNG)
+        publish = mirror.publish
+
+        def change_link(src, dst, path, *args, **kwargs):
+            if path == media:
+                note.write_text("Link removed")
+            publish(src, dst, path, *args, **kwargs)
+
+        with patch.object(mirror, "publish", change_link):
+            with self.assertRaisesRegex(ValueError, "Approval changed"):
+                self.sync()
+        self.assertFalse((self.vault / media).exists())
+        self.sync()
+        self.assertFalse((self.vault / media).exists())
+        self.assertEqual((self.vault / "AgentInbox/Report.md").read_text(), "Link removed")
+
+    def test_inbox_conflicts_fail_before_vault_writes(self):
+        (self.out / "AgentInbox").mkdir()
+        (self.vault / "AgentInbox").mkdir()
+        (self.out / "AgentInbox/First.md").write_bytes(b"new")
+        (self.vault / "AgentInbox/Keep.md").write_bytes(b"keep")
+        (self.out / "AgentInbox/keep.md").write_bytes(b"case collision")
+        with self.assertRaisesRegex(ValueError, "case or Unicode"):
+            self.sync()
+        (self.out / "AgentInbox/keep.md").unlink()
+        (self.out / "AgentInbox/Keep.md").mkdir()
+        with self.assertRaisesRegex(ValueError, "different type"):
+            self.sync()
+        self.assertFalse((self.vault / "AgentInbox/First.md").exists())
+        self.assertEqual((self.vault / "AgentInbox/Keep.md").read_bytes(), b"keep")
+
+    @unittest.skipIf(os.name == "nt", "symlinks need extra permissions on Windows")
+    def test_incoming_links_cannot_redirect_writes(self):
+        self.sync()
+        inbox = self.out / "AgentInbox"
+        inbox.mkdir()
+        (inbox / "Note.md").write_text("[[outside.png]]")
+        (inbox / "Linked").symlink_to(self.vault / "Media", target_is_directory=True)
+        (inbox / "Linked.md").symlink_to(self.note)
+        media = self.out / "zzAttachments/AgentMedia"
+        media.mkdir(parents=True)
+        (media / "outside.png").symlink_to(self.photo)
+        self.sync()
+        self.assertFalse((self.vault / "AgentInbox/Linked").exists())
+        self.assertFalse((self.vault / "AgentInbox/Linked.md").exists())
+        self.assertFalse((self.vault / "zzAttachments").exists())
+        (media / "outside.png").unlink()
+        (media / "outside.png").write_bytes(PNG)
+        (self.vault / "zzAttachments").symlink_to(self.root, target_is_directory=True)
+        with self.assertRaisesRegex(ValueError, "unsafe"):
+            self.sync()
+        self.assertFalse((self.root / "AgentMedia").exists())
+        (self.vault / "zzAttachments").unlink()
+        (inbox / "Private.md").write_bytes(b"new")
+        private = self.vault / "Private.md"
+        os.link(private, self.vault / "AgentInbox/Private.md")
+        with self.assertRaisesRegex(ValueError, "linked"):
+            self.sync()
+        self.assertEqual(private.read_bytes(), b"private")
 
     def test_hidden_config_files_and_private_note_bodies_are_not_read(self):
         config = self.vault / ".obsidian/plugins/test"

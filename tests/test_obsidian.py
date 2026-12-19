@@ -153,3 +153,24 @@ class Desktop(unittest.TestCase):
         self.assertEqual(self.files(), set())
         self.assertTrue((self.out / "Archive/Empty").is_dir())
         self.assertTrue((self.vault / "Media/demo.mp4").is_file())
+
+        # The Base will select this incoming note. It must never export the private image.
+        note = "AgentInbox/Incoming.md"
+        media = "zzAttachments/AgentMedia"
+        (self.out / "AgentInbox").mkdir()
+        (self.out / media).mkdir(parents=True)
+        (self.out / note).write_text("---\nagent-visible: true\n---\n"
+                                     "[[Plot.png]]\n![[Media/secret.png]]\n")
+        for image in ["Plot.png", "Unused.png"]:
+            shutil.copyfile(self.vault / "Media/diagram.png", self.out / media / image)
+        preview = self.run_command(self.mirror)
+        self.assertIn("Import " + note, preview.stdout)
+        self.assertFalse((self.vault / "AgentInbox").exists())
+        self.run_command(self.mirror + ["--apply"])
+        self.wait(lambda: selected() == {note})
+        self.assertEqual((self.vault / note).read_bytes(), (self.out / note).read_bytes())
+        self.assertEqual((self.vault / media / "Plot.png").read_bytes(),
+                         (self.out / media / "Plot.png").read_bytes())
+        self.assertFalse((self.vault / media / "Unused.png").exists())
+        self.run_command(self.mirror + ["--apply"])
+        self.assertFalse((self.out / "Media/secret.png").exists())

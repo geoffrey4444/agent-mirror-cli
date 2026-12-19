@@ -1,23 +1,25 @@
-"""Preview or apply a one-way mirror selected by Obsidian Bases."""
+"""Mirror notes selected by Obsidian Bases and import the destination's AgentInbox."""
 
 import argparse
 import filecmp
 import hashlib
 import json
 import os
-import posixpath
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
-import unicodedata
 from collections import defaultdict
 from pathlib import Path
 
+from links import inbox_targets, key, unambiguous
 from media import EXTENSIONS, matches_signature, valid_media
 
 BASE = "Agent-Mirror.base"
+INBOX = Path("AgentInbox")
+DEFAULT_ATTACHMENTS = "zzAttachments"
 
 
 def query(cli, vault):
@@ -53,10 +55,6 @@ def query(cli, vault):
     return rows
 
 
-def key(path):
-    return unicodedata.normalize("NFC", str(path).replace(os.sep, "/")).casefold()
-
-
 def inventory(root):
     """Collect real folder names, including empty and hidden folders. Never follow links."""
     def fail(error):
@@ -68,11 +66,12 @@ def inventory(root):
         dirs[:] = [d for d in dirs if (folder / d).resolve() == folder / d]
         rel = folder.relative_to(root)
         folders.update(rel / d for d in dirs)
-        if any(part.startswith(".") for part in rel.parts):
+        in_inbox = rel.is_relative_to(INBOX)
+        if not in_inbox and any(part.startswith(".") for part in rel.parts):
             continue
         for name in names:
             path = folder / name
-            if not name.startswith(".") and not path.is_symlink() and path.is_file():
+            if (in_inbox or not name.startswith(".")) and not path.is_symlink() and path.is_file():
                 files.add(rel / name)
     return folders, files
 
@@ -99,31 +98,26 @@ def direct_checkbox(data):
     ))
 
 
-def unambiguous(reference, target, note, candidates):
-    # Bases emits [[original link|display text]] alongside the resolved path.
-    if not reference.startswith("[[") or not reference.endswith("]]"):
-        return False
-    link = reference[2:-2].split("|", 1)[0].split("#", 1)[0]
-    if link.startswith(("./", "../")):
-        return key(posixpath.normpath(posixpath.join(note.parent.as_posix(), link))) == key(target)
-    if link.startswith("/"):
-        return key(link[1:]) == key(target)
-    matches = [p for p in candidates if ("/" + key(p)).endswith("/" + key(link))]
-    return matches == [target]
-
-
-def select(vault, rows, files):
-    # Look up CLI paths in the inventory. Never interpret a link as a disk path.
-    available = {key(p): p for p in files}
+def by_filename(files):
     by_name = defaultdict(list)
     for path in files:
         by_name[key(path.name)].append(path)
+    return by_name
+
+
+def select(vault, rows, files, incoming):
+    # Look up CLI paths in the inventory. Never interpret a link as a disk path.
+    available = {key(p): p for p in files}
+    by_name = by_filename(files)
 
     notes, owners = {}, defaultdict(set)
     for row in rows:
         note = available.get(key(row["path"]))
         if not note or note.suffix.lower() != ".md":
             raise ValueError("Base returned a missing or unsafe note path")
+        # A destination-supplied checkbox must never authorize a vault export.
+        if incoming(note):
+            continue
         src = checked(vault, note)
         info = src.stat()
         if info.st_size != int(row["bytes"]) or abs(info.st_mtime * 1000 - int(row["modified"])) > 1:
@@ -136,7 +130,7 @@ def select(vault, rows, files):
         for entry in (row["attachments"] or "").splitlines():
             reference, name = entry.split("\t")
             path = available.get(key(name))
-            if not path or path.suffix[1:].lower() not in EXTENSIONS:
+            if not path or incoming(path) or path.suffix[1:].lower() not in EXTENSIONS:
                 print(f"Skip missing or unsupported attachment: {name}", file=sys.stderr)
             elif not unambiguous(reference, path, note, by_name[key(path.name)]):
                 print(f"Skip ambiguous embed in {note}: {reference}", file=sys.stderr)
@@ -147,21 +141,55 @@ def select(vault, rows, files):
     return notes, owners
 
 
-def publish(vault, out, path, notes, owners, replace):
+def select_inbox(out, dirs, files, agent_media):
+    """Only inbox Markdown can authorize a file outside the inbox."""
+    notes, owners = {}, defaultdict(set)
+    if INBOX not in dirs:
+        return set(), set(), notes, owners
+    folders = {p for p in dirs if p.is_relative_to(INBOX)}
+    contents = {p for p in files if INBOX in p.parents}
+    if agent_media not in dirs:
+        return folders, contents, notes, owners
+
+    by_name = by_filename(files)
+    for note in contents:
+        if note.suffix.lower() != ".md":
+            continue
+        data = checked(out, note).read_bytes()
+        notes[note] = data
+        for path in inbox_targets(note, data, by_name):
+            if agent_media not in path.parents or path.suffix[1:].lower() not in EXTENSIONS:
+                continue
+            if path not in owners and not valid_media(checked(out, path)):
+                print(f"Skip unrecognized inbox media: {path}", file=sys.stderr)
+                continue
+            owners[path].add(note)
+            folders.update(parent for parent in path.parents if parent.parts)
+    return folders, contents | owners.keys(), notes, owners
+
+
+def publish(source_root, target_root, path, notes, owners, replace=False, *, importing=False):
     # A changed note must be selected again before it can authorize any copy.
-    sources = owners[path] if path in owners else [path]
-    if not any(checked(vault, n).read_bytes() == notes[n] for n in sources):
-        raise ValueError(f"Approval changed during sync. Retry: {path}")
-    src, dst = checked(vault, path), checked(out, path)
+    sources = owners.get(path, [path] if path in notes else [])
+    if sources:
+        if not any(checked(source_root, n).read_bytes() == notes[n] for n in sources):
+            raise ValueError(f"Approval changed during sync. Retry: {path}")
+    elif not (importing and INBOX in path.parents):
+        raise ValueError(f"No note authorizes copying {path}")
+    src, dst = checked(source_root, path), checked(target_root, path)
     with src.open("rb") as source:
         before = os.fstat(source.fileno())
         if path in owners:
             if not matches_signature(source, path.suffix[1:].lower()):
                 raise ValueError(f"Attachment changed during sync: {path}")
             source.seek(0)
-        if replace:
-            dst.unlink()
-        output = dst.open("xb")
+        if importing:
+            # A failed import must leave an existing vault file intact.
+            output = tempfile.NamedTemporaryFile(dir=dst.parent, prefix=".agent-", delete=False)
+        else:
+            if replace:
+                dst.unlink()
+            output = dst.open("xb")
         try:
             with output:
                 if path in notes:
@@ -169,13 +197,41 @@ def publish(vault, out, path, notes, owners, replace):
                 else:
                     shutil.copyfileobj(source, output, 1024 * 1024)
                     if os.fstat(source.fileno()).st_mtime_ns != before.st_mtime_ns:
-                        raise ValueError(f"Attachment changed during copy: {path}")
+                        raise ValueError(f"File changed during copy: {path}")
+            if importing:
+                Path(output.name).replace(checked(target_root, path))
         except BaseException:
-            checked(out, path).unlink(missing_ok=True)
+            if importing:
+                Path(output.name).unlink(missing_ok=True)
+            else:
+                checked(target_root, path).unlink(missing_ok=True)
             raise
 
 
-def sync(vault, out, *, cli="obsidian", apply=False):
+def check_initial_destination(out, agent_media):
+    """Allow pre-filled inboxes, but never adopt an existing outbound mirror."""
+    metadata = {".DS_Store", "Thumbs.db", "desktop.ini"}
+    for entry in out.iterdir():
+        if entry.name in metadata:
+            continue
+        if entry.name == INBOX.name and checked(out, INBOX).is_dir():
+            continue
+        if entry.name == agent_media.parent.name and checked(out, agent_media).is_dir():
+            if all(p.name in metadata or p.name == agent_media.name for p in entry.iterdir()):
+                continue
+        raise ValueError("Choose an empty folder or one containing only incoming trees for the first sync.")
+
+
+def sync(vault, out, *, cli="obsidian", apply=False, attachments_folder=DEFAULT_ATTACHMENTS):
+    if (not attachments_folder or attachments_folder.startswith(".")
+            or any(c in attachments_folder for c in "/\\:")
+            or key(attachments_folder) == key(INBOX)):
+        raise ValueError("Use a single visible top-level attachments folder outside AgentInbox.")
+    agent_media = Path(attachments_folder) / "AgentMedia"
+
+    def incoming(path):
+        return path.is_relative_to(INBOX) or path.is_relative_to(agent_media)
+
     vault, out = Path(vault).expanduser(), Path(out).expanduser()
     state_dir = Path.home().resolve() / ".agent-mirror-cli"
     if any(p.is_symlink() for p in (vault, out, state_dir)):
@@ -189,7 +245,7 @@ def sync(vault, out, *, cli="obsidian", apply=False):
     if not checked(vault, BASE).is_file():
         raise ValueError(f"Put {BASE} at the root of the vault first.")
 
-    # Keep ownership records outside both folders. Never adopt a populated mirror.
+    # Keep ownership records outside both folders. Only incoming trees can predate them.
     identity = hashlib.sha256(f"{vault}\0{out}".encode()).hexdigest()
     state = state_dir / (identity + ".json")
     if state.exists():
@@ -200,19 +256,43 @@ def sync(vault, out, *, cli="obsidian", apply=False):
         ):
             raise ValueError("Invalid local ownership record")
     else:
-        if any(p.name not in {".DS_Store", "Thumbs.db", "desktop.ini"} for p in out.iterdir()):
-            raise ValueError("Choose a dedicated empty folder for the first sync.")
+        check_initial_destination(out, agent_media)
         saved = {"files": [], "folders": []}
     old_files, old_dirs = set(map(Path, saved["files"])), set(map(Path, saved["folders"]))
 
     rows = query(cli, vault)
     folders, files = inventory(vault)
-    if len({key(p) for p in folders | files}) != len(folders | files):
-        raise ValueError("Conflicting case or Unicode filenames. Resolve before syncing.")
-    notes, owners = select(vault, rows, files)
-    wanted = notes.keys() | owners.keys()
     current_dirs, current_files = inventory(out)
+    inbox_dirs, inbox_files, inbox_notes, inbox_owners = select_inbox(
+        out, current_dirs, current_files, agent_media
+    )
+    # Preserve original spelling across inventories even on case-insensitive WindowsPath.
+    combined = {str(p) for paths in (folders, files, inbox_dirs, inbox_files) for p in paths}
+    if len({key(p) for p in combined}) != len(combined):
+        raise ValueError("Conflicting case or Unicode filenames. Resolve before syncing.")
+    if (inbox_dirs & files) or (inbox_files & folders):
+        raise ValueError("An incoming file or folder conflicts with a different type in the vault.")
+    make_in_vault = sorted(inbox_dirs - folders)
+    for path in make_in_vault:
+        checked(vault, path)
+    import_files = []
+    for path in sorted(inbox_files):
+        src, dst = checked(out, path), checked(vault, path)
+        if dst.exists() and not dst.is_file():
+            raise ValueError(f"Refusing to replace a non-file: {path}")
+        if path not in files or not filecmp.cmp(src, dst, shallow=False):
+            import_files.append(path)
+
+    notes, owners = select(vault, rows, files, incoming)
+    wanted = notes.keys() | owners.keys()
+    # Neither the outbound journal nor its cleanup owns destination-supplied paths.
+    folders = {p for p in folders | inbox_dirs if not incoming(p)}
+    has_media_dir = agent_media in current_dirs
+    current_dirs = {p for p in current_dirs if not incoming(p)}
+    current_files = {p for p in current_files if not incoming(p)}
     unknown = (current_files - old_files) | (current_dirs - old_dirs)
+    if has_media_dir:
+        unknown.discard(agent_media.parent)
     if unknown & (wanted | folders):
         raise ValueError("A mirror path conflicts with an unmanaged file or folder.")
     for path in sorted(unknown):
@@ -225,7 +305,8 @@ def sync(vault, out, *, cli="obsidian", apply=False):
         p for p in wanted
         if p not in current_files or not filecmp.cmp(checked(vault, p), checked(out, p), shallow=False)
     )
-    actions = [("Remove", remove), ("Prune", prune), ("Make", create), ("Copy", copy)]
+    actions = [("Remove", remove), ("Prune", prune), ("Make", create), ("Copy", copy),
+               ("Vault+", make_in_vault), ("Import", import_files)]
     lines = [f"  {action:6} {path}" for action, paths in actions for path in paths]
     mode = "Sync" if apply else "Preview"
     print(f"{mode}: {len(notes)} notes, {len(owners)} attachments, {len(folders)} folders")
@@ -255,6 +336,10 @@ def sync(vault, out, *, cli="obsidian", apply=False):
         checked(out, path).mkdir()
     for path in copy:
         publish(vault, out, path, notes, owners, path in current_files)
+    for path in make_in_vault:
+        checked(vault, path).mkdir()
+    for path in import_files:
+        publish(out, vault, path, inbox_notes, inbox_owners, importing=True)
     remember(wanted, folders)
     if lines:
         with state.with_suffix(".log").open("a", encoding="utf-8") as log:
@@ -264,8 +349,10 @@ def sync(vault, out, *, cli="obsidian", apply=False):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("vault", type=Path, help="absolute or relative path to the vault")
-    parser.add_argument("destination", type=Path, help="dedicated, initially empty folder")
+    parser.add_argument("destination", type=Path, help="dedicated mirror folder")
     parser.add_argument("--cli", default="obsidian", help="path to the Obsidian CLI")
+    parser.add_argument("--attachments-folder", default=DEFAULT_ATTACHMENTS,
+                        help="vault root folder containing AgentMedia (default: %(default)s)")
     parser.add_argument("--apply", action="store_true", help="write changes (default: preview)")
     parser.add_argument("--watch", type=int, metavar="SECONDS", help="repeat while running")
     args = parser.parse_args()
@@ -274,7 +361,8 @@ def main():
     try:
         while True:
             try:
-                sync(args.vault, args.destination, cli=args.cli, apply=args.apply)
+                sync(args.vault, args.destination, cli=args.cli, apply=args.apply,
+                     attachments_folder=args.attachments_folder)
             except (OSError, ValueError, subprocess.SubprocessError) as error:
                 print(f"Mirror incomplete: {error}", file=sys.stderr)
                 if not args.watch:
