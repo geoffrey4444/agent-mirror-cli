@@ -250,6 +250,7 @@ class Safety(unittest.TestCase):
         self.assertIn("Import AgentInbox", state.with_suffix(".log").read_text())
 
     def test_inbox_only_direct_links_to_recognized_agent_media(self):
+        (self.vault / "zzAttachments").mkdir()
         self.sync()
         inbox = self.out / "AgentInbox/Batch"
         inbox.mkdir(parents=True)
@@ -349,6 +350,7 @@ class Safety(unittest.TestCase):
         self.assertEqual((self.vault / target).read_bytes(), b"replacement")
 
     def test_inbox_link_rechecked_before_importing_media(self):
+        (self.vault / "zzAttachments").mkdir()
         self.sync()
         note = self.out / "AgentInbox/Report.md"
         note.parent.mkdir()
@@ -386,6 +388,130 @@ class Safety(unittest.TestCase):
         self.assertFalse((self.vault / "AgentInbox/First.md").exists())
         self.assertEqual((self.vault / "AgentInbox/Keep.md").read_bytes(), b"keep")
 
+    def test_import_never_changes_other_vault_files(self):
+        media = Path("zzAttachments/AgentMedia")
+        for name in ("zzAttachments/original.png", "zzAttachments/AgentMediaExtra/other.png",
+                     "AgentInboxExtra/Private.md", ".obsidian/app.json"):
+            path = self.vault / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"protected")
+
+        def protected_files():
+            result = {}
+            for path in self.vault.rglob("*"):
+                rel = path.relative_to(self.vault)
+                if rel.is_relative_to(mirror.INBOX) or rel.is_relative_to(media):
+                    continue
+                info = path.stat()
+                result[rel] = (info.st_ino, info.st_mode)
+                if path.is_file():
+                    result[rel] += (info.st_mtime_ns, path.read_bytes())
+            return result
+
+        before = protected_files()
+        self.sync()
+        inbox = self.out / "AgentInbox"
+        inbox.mkdir()
+        (self.out / media).mkdir()
+        incoming = self.out / media / "ok.png"
+        incoming.write_bytes(PNG)
+        (inbox / "New.md").write_bytes(YES + b"[[ok.png]] [[original.png]] [[other.png]]")
+        (self.out / "zzAttachments/original.png").write_bytes(PNG)
+        (self.out / "zzAttachments/AgentMediaExtra/other.png").write_bytes(PNG)
+        (self.out / "AgentInboxExtra/Private.md").write_bytes(b"unmanaged")
+        (self.out / "Open.md").write_bytes(b"edited mirror")
+        self.sync()
+        self.assertEqual((self.vault / media / "ok.png").read_bytes(), PNG)
+        self.assertEqual(protected_files(), before)
+        self.rows = []
+        incoming.write_bytes(PNG + b"updated")
+        self.sync()
+        self.assertEqual((self.vault / media / "ok.png").read_bytes(), PNG + b"updated")
+        self.assertFalse((self.out / "Open.md").exists())
+        self.assertEqual(protected_files(), before)
+        shutil.rmtree(inbox)
+        incoming.unlink()
+        self.sync()
+        self.assertEqual(protected_files(), before)
+        self.assertTrue((self.vault / "AgentInbox/New.md").is_file())
+        self.assertTrue((self.vault / media / "ok.png").is_file())
+
+    def test_missing_attachments_parent_is_never_created(self):
+        (self.out / "AgentInbox").mkdir()
+        (self.out / "AgentInbox/New.md").write_text("[[ok.png]]")
+        media = self.out / "zzAttachments/AgentMedia"
+        media.mkdir(parents=True)
+        (media / "ok.png").write_bytes(PNG)
+        for apply in (False, True):
+            with self.assertRaisesRegex(ValueError, "Missing vault attachments folder"):
+                self.sync(apply=apply)
+        self.assertFalse((self.vault / "zzAttachments").exists())
+        self.assertFalse((self.vault / "AgentInbox").exists())
+
+    def test_invalid_import_plan_cannot_write_outside_allowed_folders(self):
+        for path in (Path("Private.md"), Path("AgentInbox/../Private.md"),
+                     Path("zzAttachments"), Path("zzAttachments/AgentMediaExtra"),
+                     Path("Other/AgentMedia"), Path("AgentInboxExtra"),
+                     self.vault / "Private.md"):
+            for plan in [({path}, set(), {}, {}), (set(), {path}, {}, {})]:
+                with self.subTest(path=path, plan=plan), patch.object(
+                    mirror, "select_inbox", return_value=plan
+                ), self.assertRaisesRegex(ValueError, "Refusing vault write"):
+                    self.sync()
+        # Even a valid snapshot of an out-of-scope file cannot authorize the writer.
+        path = Path("Private.md")
+        (self.out / path).write_bytes(b"edited")
+        with self.assertRaisesRegex(ValueError, "Refusing vault write"):
+            mirror.publish(self.out, self.vault, path, {path: b"edited"}, {},
+                           import_media=Path("zzAttachments/AgentMedia"))
+        self.assertEqual((self.vault / path).read_bytes(), b"private")
+        self.assertFalse((self.vault / "zzAttachments").exists())
+
+    @unittest.skipIf(os.name == "nt", "symlinks need extra permissions on Windows")
+    def test_state_and_log_links_cannot_redirect_writes(self):
+        self.sync()
+        private = self.vault / "Private.md"
+        state = next((self.root / ".agent-mirror-cli").glob("*.json"))
+        # Earlier versions used this predictable path when updating the journal.
+        state.with_suffix(".tmp").symlink_to(private)
+        self.rows = []
+        self.sync()
+        self.assertEqual(private.read_bytes(), b"private")
+        self.rows = [self.row()]
+        log = state.with_suffix(".log")
+        log.unlink()
+        log.symlink_to(private)
+        with self.assertRaisesRegex(ValueError, "unsafe"):
+            self.sync()
+        log.unlink()
+        os.link(private, log)
+        with self.assertRaisesRegex(ValueError, "linked"):
+            self.sync()
+        self.assertEqual(private.read_bytes(), b"private")
+
+    @unittest.skipUnless(os.name == "posix", "requires directory-relative operations")
+    def test_parent_redirect_during_copy_cannot_replace_or_unlink_private_files(self):
+        self.sync()
+        inbox = self.vault / "AgentInbox"
+        inbox.mkdir()
+        (self.out / "AgentInbox").mkdir()
+        (self.out / "AgentInbox/Private.md").write_bytes(b"new")
+        moved = self.vault / "AgentInboxMoved"
+        copy = shutil.copyfileobj
+
+        def redirect(src, dst, size):
+            copy(src, dst, size)
+            staged = next(inbox.glob(".agent-*"))
+            inbox.rename(moved)
+            inbox.symlink_to(self.vault, target_is_directory=True)
+            (self.vault / staged.name).write_bytes(b"unrelated")
+
+        with patch("shutil.copyfileobj", redirect), self.assertRaisesRegex(ValueError, "unsafe"):
+            self.sync()
+        self.assertEqual((self.vault / "Private.md").read_bytes(), b"private")
+        self.assertEqual(next(self.vault.glob(".agent-*")).read_bytes(), b"unrelated")
+        self.assertEqual(list(moved.iterdir()), [])
+
     @unittest.skipIf(os.name == "nt", "symlinks need extra permissions on Windows")
     def test_incoming_links_cannot_redirect_writes(self):
         self.sync()
@@ -408,6 +534,7 @@ class Safety(unittest.TestCase):
             self.sync()
         self.assertFalse((self.root / "AgentMedia").exists())
         (self.vault / "zzAttachments").unlink()
+        (self.vault / "zzAttachments").mkdir()
         (inbox / "Private.md").write_bytes(b"new")
         private = self.vault / "Private.md"
         os.link(private, self.vault / "AgentInbox/Private.md")

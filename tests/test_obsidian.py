@@ -156,7 +156,8 @@ class Desktop(unittest.TestCase):
 
         # The Base will select this incoming note. It must never export the private image.
         note = "AgentInbox/Incoming.md"
-        media = "zzAttachments/AgentMedia"
+        media = "Media/AgentMedia"
+        self.mirror.extend(["--attachments-folder", "Media"])
         (self.out / "AgentInbox").mkdir()
         (self.out / media).mkdir(parents=True)
         (self.out / note).write_text("---\nagent-visible: true\n---\n"

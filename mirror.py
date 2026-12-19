@@ -9,13 +9,13 @@ import re
 import shutil
 import subprocess
 import sys
-import tempfile
 import time
 from collections import defaultdict
 from pathlib import Path
 
 from links import inbox_targets, key, unambiguous
 from media import EXTENSIONS, matches_signature, valid_media
+from writes import append_log, checked, contains, make_directory, remove_from_mirror, write_file
 
 BASE = "Agent-Mirror.base"
 INBOX = Path("AgentInbox")
@@ -76,14 +76,13 @@ def inventory(root):
     return folders, files
 
 
-def checked(root, path):
-    """Only paths from the filesystem inventory reach this point."""
-    full = root / path
-    if not full.is_relative_to(root) or full.resolve() != full:
-        raise ValueError(f"Refusing unsafe path: {full}")
-    if full.is_file() and full.stat().st_nlink > 1:
-        raise ValueError(f"Refusing linked path: {full}")
-    return full
+def require_import_path(path, agent_media, *, directory=False):
+    """Enforce the vault write boundary independently of selection and saved state."""
+    if not path.anchor and ".." not in path.parts:
+        for allowed in (INBOX, agent_media):
+            if path.parts[:len(allowed.parts)] == allowed.parts and (directory or path != allowed):
+                return
+    raise ValueError(f"Refusing vault write outside AgentInbox or {agent_media}: {path}")
 
 
 def direct_checkbox(data):
@@ -164,11 +163,19 @@ def select_inbox(out, dirs, files, agent_media):
                 print(f"Skip unrecognized inbox media: {path}", file=sys.stderr)
                 continue
             owners[path].add(note)
-            folders.update(parent for parent in path.parents if parent.parts)
+            folders.update(parent for parent in path.parents if parent.is_relative_to(agent_media))
     return folders, contents | owners.keys(), notes, owners
 
 
-def publish(source_root, target_root, path, notes, owners, replace=False, *, importing=False):
+def publish(source_root, target_root, path, notes, owners, replace=False, *, import_media=None):
+    importing = import_media is not None
+    if importing:
+        require_import_path(path, import_media)
+        if import_media in path.parents and (
+            not owners.get(path) or path.suffix[1:].lower() not in EXTENSIONS
+            or any(INBOX not in note.parents for note in owners[path])
+        ):
+            raise ValueError(f"No inbox note authorizes this media: {path}")
     # A changed note must be selected again before it can authorize any copy.
     sources = owners.get(path, [path] if path in notes else [])
     if sources:
@@ -176,36 +183,21 @@ def publish(source_root, target_root, path, notes, owners, replace=False, *, imp
             raise ValueError(f"Approval changed during sync. Retry: {path}")
     elif not (importing and INBOX in path.parents):
         raise ValueError(f"No note authorizes copying {path}")
-    src, dst = checked(source_root, path), checked(target_root, path)
+    src = checked(source_root, path)
     with src.open("rb") as source:
         before = os.fstat(source.fileno())
         if path in owners:
             if not matches_signature(source, path.suffix[1:].lower()):
                 raise ValueError(f"Attachment changed during sync: {path}")
             source.seek(0)
-        if importing:
-            # A failed import must leave an existing vault file intact.
-            output = tempfile.NamedTemporaryFile(dir=dst.parent, prefix=".agent-", delete=False)
-        else:
-            if replace:
-                dst.unlink()
-            output = dst.open("xb")
-        try:
-            with output:
-                if path in notes:
-                    output.write(notes[path])
-                else:
-                    shutil.copyfileobj(source, output, 1024 * 1024)
-                    if os.fstat(source.fileno()).st_mtime_ns != before.st_mtime_ns:
-                        raise ValueError(f"File changed during copy: {path}")
-            if importing:
-                Path(output.name).replace(checked(target_root, path))
-        except BaseException:
-            if importing:
-                Path(output.name).unlink(missing_ok=True)
+        with write_file(target_root, path, replace=importing or replace,
+                        mode=0o600 if importing else 0o666) as output:
+            if path in notes:
+                output.write(notes[path])
             else:
-                checked(target_root, path).unlink(missing_ok=True)
-            raise
+                shutil.copyfileobj(source, output, 1024 * 1024)
+                if os.fstat(source.fileno()).st_mtime_ns != before.st_mtime_ns:
+                    raise ValueError(f"File changed during copy: {path}")
 
 
 def check_initial_destination(out, agent_media):
@@ -240,14 +232,16 @@ def sync(vault, out, *, cli="obsidian", apply=False, attachments_folder=DEFAULT_
     if not vault.is_dir() or not out.is_dir():
         raise ValueError("Both paths must be directories.")
     for a, b in [(vault, out), (vault, state_dir), (out, state_dir)]:
-        if a.is_relative_to(b) or b.is_relative_to(a):
+        if contains(a, b) or contains(b, a):
             raise ValueError("Vault, destination and local state must be separate.")
     if not checked(vault, BASE).is_file():
         raise ValueError(f"Put {BASE} at the root of the vault first.")
 
     # Keep ownership records outside both folders. Only incoming trees can predate them.
     identity = hashlib.sha256(f"{vault}\0{out}".encode()).hexdigest()
-    state = state_dir / (identity + ".json")
+    state = checked(state_dir, identity + ".json")
+    log_path = Path(identity + ".log")
+    checked(state_dir, log_path)
     if state.exists():
         saved = json.loads(state.read_text(encoding="utf-8"))
         if not isinstance(saved, dict) or not all(
@@ -266,6 +260,13 @@ def sync(vault, out, *, cli="obsidian", apply=False, attachments_folder=DEFAULT_
     inbox_dirs, inbox_files, inbox_notes, inbox_owners = select_inbox(
         out, current_dirs, current_files, agent_media
     )
+    for path in inbox_dirs:
+        require_import_path(path, agent_media, directory=True)
+    for path in inbox_files:
+        require_import_path(path, agent_media)
+    if inbox_owners and not checked(vault, agent_media.parent).is_dir():
+        raise ValueError(f"Missing vault attachments folder: {agent_media.parent}. "
+                         "Create it or specify an existing --attachments-folder.")
     # Preserve original spelling across inventories even on case-insensitive WindowsPath.
     combined = {str(p) for paths in (folders, files, inbox_dirs, inbox_files) for p in paths}
     if len({key(p) for p in combined}) != len(combined):
@@ -286,7 +287,7 @@ def sync(vault, out, *, cli="obsidian", apply=False, attachments_folder=DEFAULT_
     notes, owners = select(vault, rows, files, incoming)
     wanted = notes.keys() | owners.keys()
     # Neither the outbound journal nor its cleanup owns destination-supplied paths.
-    folders = {p for p in folders | inbox_dirs if not incoming(p)}
+    folders = {p for p in folders if not incoming(p)}
     has_media_dir = agent_media in current_dirs
     current_dirs = {p for p in current_dirs if not incoming(p)}
     current_files = {p for p in current_files if not incoming(p)}
@@ -317,9 +318,8 @@ def sync(vault, out, *, cli="obsidian", apply=False, attachments_folder=DEFAULT_
 
     def remember(paths, dirs):
         record = {"files": sorted(map(str, paths)), "folders": sorted(map(str, dirs))}
-        temp = state.with_suffix(".tmp")
-        temp.write_text(json.dumps(record), encoding="utf-8")
-        temp.replace(state)
+        with write_file(state_dir, Path(state.name), replace=True) as output:
+            output.write(json.dumps(record).encode("utf-8"))
 
     # Journal planned paths first so the next run can recover after interruption.
     state_dir.mkdir(mode=0o700, exist_ok=True)
@@ -327,23 +327,21 @@ def sync(vault, out, *, cli="obsidian", apply=False, attachments_folder=DEFAULT_
         return
     remember(old_files | wanted, old_dirs | folders)
     for path in remove:
-        checked(out, path).unlink()
+        remove_from_mirror(out, path)
     for path in prune:
-        folder = checked(out, path)
-        if not any(folder.iterdir()):
-            folder.rmdir()
+        remove_from_mirror(out, path, directory=True)
     for path in create:
-        checked(out, path).mkdir()
+        make_directory(out, path)
     for path in copy:
         publish(vault, out, path, notes, owners, path in current_files)
     for path in make_in_vault:
-        checked(vault, path).mkdir()
+        require_import_path(path, agent_media, directory=True)
+        make_directory(vault, path)
     for path in import_files:
-        publish(out, vault, path, inbox_notes, inbox_owners, importing=True)
+        publish(out, vault, path, inbox_notes, inbox_owners, import_media=agent_media)
     remember(wanted, folders)
     if lines:
-        with state.with_suffix(".log").open("a", encoding="utf-8") as log:
-            print(time.strftime("%Y-%m-%d %H:%M:%S"), *lines, sep="\n", file=log)
+        append_log(state_dir, log_path, "\n".join([time.strftime("%Y-%m-%d %H:%M:%S"), *lines]) + "\n")
 
 
 def main():

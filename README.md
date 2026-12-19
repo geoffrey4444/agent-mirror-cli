@@ -51,7 +51,7 @@ python3 mirror.py synthetic-vault demo-mirror --apply --watch 5
 
 ## Use it with Google Drive
 
-1. Keep `mirror.py`, `links.py` and `media.py` together outside your vault. Copy **only `Agent-Mirror.base`** into the vault root. Use the copy from the top level of the extracted project. Keep the supplied view name, filters and columns intact.
+1. Keep `mirror.py`, `links.py`, `media.py` and `writes.py` together outside your vault. Copy **only `Agent-Mirror.base`** into the vault root. Use the copy from the top level of the extracted project. Keep the supplied view name, filters and columns intact.
 2. In the intended account's Google Drive for desktop, create a new empty folder such as `Obsidian Mirror`. Use its **local path**. Keep the original vault outside any Drive backup or sync location. The two folders must be separate and neither can contain the other.
 3. Open the vault in Obsidian and add `agent-visible` as a **Checkbox** on a harmless note. Check it. The saved note should start with ordinary Obsidian frontmatter like this.
 
@@ -79,19 +79,21 @@ Keep Obsidian, Drive and the terminal process running for continuous updates. Us
 
 Create `AgentInbox` at the **destination root** to send files back. No checkbox is required. If the folder is absent, nothing is imported. You can start with an empty destination or one containing only the two incoming trees.
 
+The script checks every proposed vault write against `AgentInbox/` and `zzAttachments/AgentMedia/` before applying the plan and again when writing. It can create those two folders and their subfolders. **The parent attachments folder must already exist in the vault.** If a media import needs a missing parent, the run stops before making changes. Removal and pruning apply only to the destination.
+
 - Every regular file under `AgentInbox/` is copied to the same path in the vault, including loose media, dotfiles and nested folders. Empty folders are preserved. Symlinks are skipped or rejected and hard-linked files are rejected.
 - Outside the inbox, only supported media directly linked from inbox `.md` notes can be imported. Put it under `zzAttachments/AgentMedia/` in the destination. The same path and subfolders are used in the vault. Use `--attachments-folder Media` on every run if your top-level attachments folder is `Media` instead. Only the `AgentMedia` subfolder qualifies.
 - Both ordinary links and embeds work. For example, `AgentInbox/Report.md` can use `[[zzAttachments/AgentMedia/Plot.png]]` and `![Guide](../zzAttachments/AgentMedia/Field%20guide.pdf#page=2)`. Python recognizes direct wikilinks and inline Markdown links in the destination. Use a full vault path or explicit relative path for duplicate names. Ambiguous names, external URLs, unlinked files and files that fail the [media checks](media.py) are skipped.
 - These two trees are reserved for imports. The outbound mirror leaves them alone, even if an inbox note sets `agent-visible: true`. Incoming files never authorize exports of other vault contents.
 - The destination wins for matching paths. A later run can replace your edits in the vault. Move work you want to keep editing to a different vault folder and remove the destination copy. Removing a destination file or link never deletes the vault copy.
 
-To try this after the synthetic vault demo, run the following from the project directory.
+The synthetic vault uses `Media` for attachments. To try this after the demo, run the following from the project directory.
 
 ```sh
-mkdir -p demo-mirror/AgentInbox demo-mirror/zzAttachments/AgentMedia
-cp synthetic-vault/Media/diagram.png demo-mirror/zzAttachments/AgentMedia/Plot.png
-printf '%s\n' '[[zzAttachments/AgentMedia/Plot.png]]' > demo-mirror/AgentInbox/Report.md
-python3 mirror.py synthetic-vault demo-mirror
+mkdir -p demo-mirror/AgentInbox demo-mirror/Media/AgentMedia
+cp synthetic-vault/Media/diagram.png demo-mirror/Media/AgentMedia/Plot.png
+printf '%s\n' '[[Media/AgentMedia/Plot.png]]' > demo-mirror/AgentInbox/Report.md
+python3 mirror.py synthetic-vault demo-mirror --attachments-folder Media
 ```
 
 Inspect the preview. `Vault+` creates a vault folder and `Import` writes a vault file. Run again with `--apply` to import the note and image. Watch mode follows the same rules.
@@ -109,7 +111,7 @@ Inspect the preview. `Vault+` creates a vault folder and `Import` writes a vault
 
 If the CLI can't find the vault, open it in Obsidian, verify its folder name is unique, and check `obsidian vault="My Vault" vault info=path`. To inspect selection alone, run `obsidian vault="My Vault" base:query path=Agent-Mirror.base view=Mirror format=json`. The preview also applies the file checks.
 
-A failed query, disconnected volume or incomplete run may leave stale copies. Fix the reported problem and retry. Watch mode retries after the interval. Sync runs file by file, without a whole-vault transaction. Use trusted local folders. Removing a copy cannot recall Drive trash, history, previous downloads or AI ingestion. Drive controls cloud upload timing and hidden folder support.
+A failed query, disconnected volume or incomplete run may leave stale copies. Fix the reported problem and retry. Watch mode retries after the interval. Sync runs file by file, without a whole-vault transaction. Use separate, trusted local folders. Avoid overlapping mounts and moving directories during sync. On macOS and Linux the script holds the parent directory open during each write. Windows uses path checks without directory file descriptors. Removing a copy cannot recall Drive trash, history, previous downloads or AI ingestion. Drive controls cloud upload timing and hidden folder support.
 
 ## Tests
 
