@@ -16,6 +16,7 @@ FIXTURE = Path(__file__).resolve().parents[1] / "synthetic-vault"
 YES = b"---\nagent-visible: true\n---\n"
 EMBED = "[[photo.png|150]]\tMedia/photo.png"
 PNG = (FIXTURE / "Media/diagram.png").read_bytes()
+VAULT_NOT_READY = 'Error: Command "vault" not found. Did you mean: daily?'
 
 
 class Safety(unittest.TestCase):
@@ -70,6 +71,46 @@ class Safety(unittest.TestCase):
         self.sync(apply=False)
         self.assertFalse((self.root / ".agent-mirror-cli").exists())
         self.assertFalse(list(self.out.iterdir()))
+
+    def test_vault_command_retried_during_startup(self):
+        responses = [VAULT_NOT_READY, str(self.vault), json.dumps(self.rows)]
+        with patch("time.sleep") as sleep, patch("subprocess.run", side_effect=[
+            subprocess.CompletedProcess([], 0, text) for text in responses
+        ]) as run:
+            self.assertEqual(mirror.query("obsidian", self.vault), self.rows)
+        sleep.assert_called_once_with(0.25)
+        self.assertEqual([c.args[0][1:] for c in run.call_args_list], [
+            ["vault=Notes", "vault", "info=path"],
+            ["vault=Notes", "vault", "info=path"],
+            ["vault=Notes", "base:query", "path=Agent-Mirror.base", "view=Mirror", "format=json"],
+        ])
+
+    def test_vault_command_retries_are_bounded(self):
+        self.sync()
+        failure = subprocess.CompletedProcess([], 0, VAULT_NOT_READY)
+        with patch("time.sleep") as sleep, patch("subprocess.run", side_effect=[failure] * 3) as run:
+            with self.assertRaises(ValueError) as error:
+                mirror.sync(self.vault, self.out, apply=True)
+        self.assertEqual(str(error.exception), VAULT_NOT_READY)
+        self.assertEqual(run.call_count, 3)
+        self.assertEqual(sleep.call_count, 2)
+        self.assertEqual(self.files(), {"Open.md", "Media/photo.png"})
+
+    def test_other_cli_errors_are_not_retried(self):
+        for responses in [
+            ['Error: Command "vaults" not found.'],
+            ["Error: Vault not found."],
+            [str(self.vault), VAULT_NOT_READY],
+            [str(self.vault), 'Error: Command "base:query" not found.'],
+        ]:
+            with self.subTest(responses=responses), patch("time.sleep") as sleep, patch(
+                "subprocess.run", side_effect=[subprocess.CompletedProcess([], 0, text) for text in responses]
+            ) as run:
+                with self.assertRaises(ValueError) as error:
+                    mirror.query("obsidian", self.vault)
+                self.assertEqual(str(error.exception), responses[-1])
+                self.assertEqual(run.call_count, len(responses))
+                sleep.assert_not_called()
 
     def test_invalid_cli_responses_do_not_delete(self):
         self.sync()

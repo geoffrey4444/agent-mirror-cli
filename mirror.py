@@ -24,11 +24,17 @@ def query(cli, vault):
     cli = shutil.which(cli) or cli  # Also find the Windows .com launcher.
 
     def run(*args):
-        result = subprocess.run(
-            [cli, f"vault={vault.name}", *args], capture_output=True,
-            encoding="utf-8", timeout=90, check=True,
-        )
-        text = result.stdout.strip()
+        # Obsidian can dispatch queued requests before registering the vault command.
+        retries = 2 if args == ("vault", "info=path") else 0
+        for attempt in range(retries + 1):
+            result = subprocess.run(
+                [cli, f"vault={vault.name}", *args], capture_output=True,
+                encoding="utf-8", timeout=90, check=True,
+            )
+            text = result.stdout.strip()
+            if attempt == retries or not text.startswith('Error: Command "vault" not found.'):
+                break
+            time.sleep(0.25)
         if not text or text.startswith("Error:"):  # CLI errors sometimes exit with 0
             raise ValueError(text or result.stderr or "No response from Obsidian")
         return text
