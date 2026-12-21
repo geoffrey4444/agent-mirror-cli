@@ -20,6 +20,21 @@ from writes import append_log, checked, contains, make_directory, remove_from_mi
 BASE = "Agent-Mirror.base"
 INBOX = Path("AgentInbox")
 DEFAULT_ATTACHMENTS = "zzAttachments"
+LOG_TAG = "com.geoffrey4444.obsidian-mirror"
+
+
+def system_log(message):
+    """Report aggregate sync status to the macOS system log, not a new file."""
+    if sys.platform != "darwin":
+        return
+    try:
+        subprocess.check_call(
+            ["/usr/bin/logger", "-t", LOG_TAG, "-p", "user.notice", f"{LOG_TAG}: {message}"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        # Logging must not prevent a sync or turn a successful sync into a failure.
+        print("Could not write mirror status to the system log", file=sys.stderr)
 
 
 def query(cli, vault):
@@ -278,6 +293,8 @@ def check_initial_destination(out, agent_media):
 
 
 def sync(vault, out, *, cli="obsidian", apply=False, attachments_folder=DEFAULT_ATTACHMENTS):
+    if apply:
+        system_log("Sync started")
     if (not attachments_folder or attachments_folder.startswith(".")
             or any(c in attachments_folder for c in "/\\:")
             or key(attachments_folder) == key(INBOX)):
@@ -415,6 +432,9 @@ def sync(vault, out, *, cli="obsidian", apply=False, attachments_folder=DEFAULT_
         remember(wanted, folders, synced)
     if lines:
         append_log(state_dir, log_path, "\n".join([time.strftime("%Y-%m-%d %H:%M:%S"), *lines]) + "\n")
+    system_log(f"Sync completed: {len(copy) + len(import_files)} of "
+               f"{len(wanted) + len(inbox_files)} files new or updated "
+               f"({len(copy)}/{len(wanted)} mirrored, {len(import_files)}/{len(inbox_files)} imported)")
 
 
 def main():
@@ -435,6 +455,8 @@ def main():
                 sync(args.vault, args.destination, cli=args.cli, apply=args.apply,
                      attachments_folder=args.attachments_folder)
             except (OSError, ValueError, subprocess.SubprocessError) as error:
+                if args.apply:
+                    system_log("Sync incomplete")
                 print(f"Mirror incomplete: {error}", file=sys.stderr)
                 if not args.watch:
                     return 1

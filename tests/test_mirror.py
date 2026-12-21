@@ -7,7 +7,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 import mirror
 from media import valid_media
@@ -32,6 +32,7 @@ class Safety(unittest.TestCase):
         stack.enter_context(patch.object(Path, "home", return_value=root))
         stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
         stack.enter_context(contextlib.redirect_stderr(io.StringIO()))
+        self.system_log = stack.enter_context(patch.object(mirror, "system_log"))
         shutil.copyfile(FIXTURE / mirror.BASE, self.vault / mirror.BASE)
         self.note = self.vault / "Open.md"
         self.note.write_bytes(YES + b"![[photo.png|150]]\n")
@@ -71,6 +72,41 @@ class Safety(unittest.TestCase):
         self.sync(apply=False)
         self.assertFalse((self.root / ".agent-mirror-cli").exists())
         self.assertFalse(list(self.out.iterdir()))
+
+    def test_system_log_counts_changes_and_noop_without_growing_change_log(self):
+        self.sync(apply=False)
+        self.system_log.assert_not_called()
+        self.sync()
+        self.assertEqual(self.system_log.call_args_list, [
+            call("Sync started"),
+            call("Sync completed: 2 of 2 files new or updated (2/2 mirrored, 0/0 imported)"),
+        ])
+        log = next((self.root / ".agent-mirror-cli").glob("*.log"))
+        original = log.read_bytes()
+        self.system_log.reset_mock()
+        self.sync()
+        self.assertEqual(self.system_log.call_args_list, [
+            call("Sync started"),
+            call("Sync completed: 0 of 2 files new or updated (0/2 mirrored, 0/0 imported)"),
+        ])
+        self.assertEqual(log.read_bytes(), original)
+        self.system_log.reset_mock()
+        self.note.write_bytes(self.note.read_bytes() + b"new text")
+        self.rows = [self.row()]
+        (self.out / "AgentInbox").mkdir()
+        (self.out / "AgentInbox/New.md").write_bytes(b"inbox")
+        self.sync()
+        self.assertEqual(self.system_log.call_args_list, [
+            call("Sync started"),
+            call("Sync completed: 2 of 3 files new or updated (1/2 mirrored, 1/1 imported)"),
+        ])
+
+    def test_failed_sync_does_not_log_completion(self):
+        self.rows = []
+        with patch.object(mirror, "query", side_effect=ValueError("test error")):
+            with self.assertRaises(ValueError):
+                mirror.sync(self.vault, self.out, apply=True)
+        self.system_log.assert_called_once_with("Sync started")
 
     def test_vault_command_retried_during_startup(self):
         responses = [VAULT_NOT_READY, str(self.vault), json.dumps(self.rows)]
@@ -814,3 +850,26 @@ class Safety(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "empty"):
             self.sync()
         self.assertEqual(self.files(), {"Open.md", "Media/photo.png"})
+
+
+class SystemLog(unittest.TestCase):
+    def test_macos_logger_uses_tag_and_notice(self):
+        with patch.object(mirror.sys, "platform", "darwin"), patch("subprocess.check_call") as run:
+            mirror.system_log("Sync started")
+        run.assert_called_once_with(
+            ["/usr/bin/logger", "-t", mirror.LOG_TAG, "-p", "user.notice",
+             f"{mirror.LOG_TAG}: Sync started"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5,
+        )
+
+    def test_other_platforms_skip_logger(self):
+        with patch.object(mirror.sys, "platform", "linux"), patch("subprocess.check_call") as run:
+            mirror.system_log("Sync started")
+        run.assert_not_called()
+
+    def test_logging_failure_is_nonfatal(self):
+        with patch.object(mirror.sys, "platform", "darwin"), patch(
+            "subprocess.check_call", side_effect=OSError("logger unavailable")
+        ), contextlib.redirect_stderr(io.StringIO()) as stderr:
+            mirror.system_log("Sync started")
+        self.assertIn("Could not write mirror status", stderr.getvalue())

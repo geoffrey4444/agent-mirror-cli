@@ -119,6 +119,14 @@ Inspect the preview. `Vault+` creates a vault folder and `Import` writes a vault
 
 If the CLI can't find the vault, open it in Obsidian, verify its folder name is unique, and check `obsidian vault="My Vault" vault info=path`. To inspect selection alone, run `obsidian vault="My Vault" base:query path=Agent-Mirror.base view=Mirror format=json`. The preview also applies the file checks.
 
+On macOS each applied run logs its start and successful completion (with aggregate counts of new or updated and total outbound and incoming files), or an incomplete-run status, using the built-in system logger. No note names or contents are included in these status messages. View them with:
+
+```sh
+log show --last 1h --predicate 'eventMessage CONTAINS "com.geoffrey4444.obsidian-mirror"'
+```
+
+The existing local change log still grows only when changes occur, not on a no-op sync. Previews do not write status logs.
+
 A failed query, disconnected volume or incomplete run may leave stale copies. Fix the reported problem and retry. Watch mode retries after the interval. Sync runs file by file, without a whole-vault transaction. Use separate, trusted local folders. Avoid overlapping mounts and moving directories during sync. On macOS and Linux the script holds the parent directory open during each write. Windows uses path checks without directory file descriptors. Removing a copy cannot recall Drive trash, history, previous downloads or AI ingestion. Drive controls cloud upload timing and hidden folder support.
 
 ## Tests
